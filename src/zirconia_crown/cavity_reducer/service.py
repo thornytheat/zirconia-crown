@@ -2,19 +2,25 @@
 
 from __future__ import annotations
 
-from typing import Sequence
+from typing import Any, Sequence
 
 from zirconia_crown.puck_collector.contracts import CollectionPlan
-from zirconia_crown.shade_aligner.contracts import AlignedMicrobatch, PowderScaleProfile
+from zirconia_crown.shade_aligner.contracts import AlignedMicrobatch, AlignedPuckFeature, PowderScaleProfile
 from zirconia_crown.shade_aligner.service import ShadeAlignerService
 
 from .contracts import CavityReductionReport, ShardAccumState
 from .puck_fold import (
+    _feature_weighted_score,
+    _puck_hash_int,
     empty_shard_state,
     finalize_reduction,
     fold_aligned_microbatch,
+    fold_puck_entries,
     merge_accum_states,
+    retract_puck_from_state,
     retract_tp_from_state,
+    state_from_json,
+    state_to_json,
 )
 
 
@@ -76,3 +82,65 @@ class CavityReducerService:
         """Deduct a single retracted puck from an accumulated state."""
         updated = retract_tp_from_state(state, old_tp)
         return finalize_reduction(updated, (updated,))
+
+    @staticmethod
+    def build_puck_entry(
+        feature: AlignedPuckFeature,
+        sinter_batch_id: str,
+    ) -> dict[str, Any]:
+        """Serialize one clean aligned feature into a ledger-ready puck receipt."""
+        # Match the Decimal-domain weighted score used by the fold kernel so a
+        # retraction rebuild yields the exact same weighted_score and digest.
+        weighted = float(_feature_weighted_score(feature))
+        return {
+            "puck_code": feature.puck_code,
+            "sinter_batch_id": sinter_batch_id,
+            "recipe_version": feature.recipe_version,
+            "shard_id": feature.shard_id,
+            "translucency_tp": feature.translucency_tp,
+            "yttria_z": feature.yttria_z,
+            "density_z": feature.density_z,
+            "power_log_ratio": feature.power_log_ratio,
+            "temp_delta_norm": feature.temp_delta_norm,
+            "weighted_score": weighted,
+            "feature_hash_hex": f"{_puck_hash_int(feature):064x}",
+        }
+
+    def retract_ledgered_puck(
+        self,
+        state: ShardAccumState,
+        old_tp: float,
+        weighted_score: float,
+        feature_hash_hex: str,
+    ) -> ShardAccumState:
+        """Exact in-place retraction matching a from-scratch fold of survivors."""
+        return retract_puck_from_state(
+            state,
+            old_tp=old_tp,
+            weighted_score=weighted_score,
+            feature_hash_hex=feature_hash_hex,
+        )
+
+    def rebuild_from_entries(
+        self,
+        entries: Sequence[Any],
+        sinter_batch_id: str,
+        recipe_version: int,
+    ) -> CavityReductionReport:
+        """Rebuild a full reduction report from persisted puck receipts only."""
+        merged, shard_states = fold_puck_entries(
+            entries,
+            sinter_batch_id=sinter_batch_id,
+            recipe_version=recipe_version,
+        )
+        return finalize_reduction(merged, shard_states)
+
+    @staticmethod
+    def dump_state(state: ShardAccumState) -> str:
+        """Canonical JSON serialization of an accumulator for the ledger."""
+        return state_to_json(state)
+
+    @staticmethod
+    def load_state(raw: str) -> ShardAccumState:
+        """Hydrate an accumulator from canonical ledger JSON."""
+        return state_from_json(raw)

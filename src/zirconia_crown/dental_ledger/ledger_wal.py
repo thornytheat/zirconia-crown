@@ -9,6 +9,7 @@ from typing import Iterator
 
 from .contracts import (
     BatchCommitRecord,
+    CommittedPuckEntry,
     DensifyCheckpoint,
     QuarantinedShardRecord,
     RecipeVersion,
@@ -42,7 +43,29 @@ CREATE TABLE IF NOT EXISTS retracted_pucks (
     reason TEXT NOT NULL, recorded_ts INTEGER NOT NULL,
     PRIMARY KEY(puck_code, sinter_batch_id)
 );
+CREATE TABLE IF NOT EXISTS batch_puck_entries (
+    puck_code TEXT NOT NULL, sinter_batch_id TEXT NOT NULL,
+    recipe_version INTEGER NOT NULL, shard_id INTEGER NOT NULL,
+    translucency_tp REAL NOT NULL, yttria_z REAL NOT NULL, density_z REAL NOT NULL,
+    power_log_ratio REAL NOT NULL, temp_delta_norm REAL NOT NULL,
+    weighted_score REAL NOT NULL, feature_hash_hex TEXT NOT NULL,
+    PRIMARY KEY(puck_code, sinter_batch_id)
+);
+CREATE TABLE IF NOT EXISTS batch_accum_states (
+    sinter_batch_id TEXT PRIMARY KEY, recipe_version INTEGER NOT NULL,
+    merged_state_json TEXT NOT NULL, shard_states_json TEXT NOT NULL,
+    digest_sha256 TEXT NOT NULL, quarantined_shard_ids TEXT NOT NULL
+);
 """
+
+# Additive migrations for ledger files created before online retraction support.
+_MIGRATIONS = (
+    (
+        "batch_commits",
+        "assessment_status",
+        "ALTER TABLE batch_commits ADD COLUMN assessment_status TEXT NOT NULL DEFAULT 'valid';",
+    ),
+)
 
 
 class SqliteWalStore:
@@ -62,6 +85,14 @@ class SqliteWalStore:
         self._conn.execute("PRAGMA foreign_keys=ON;")
         self._conn.execute("PRAGMA busy_timeout=5000;")
         self._conn.executescript(SCHEMA_SQL)
+        self._apply_migrations()
+
+    def _apply_migrations(self) -> None:
+        """Idempotently add columns introduced after the initial environment snapshot."""
+        for table, column, ddl in _MIGRATIONS:
+            cols = {row["name"] for row in self._conn.execute(f"PRAGMA table_info({table});").fetchall()}
+            if column not in cols:
+                self._conn.execute(ddl)
 
     @property
     def connection(self) -> sqlite3.Connection:
@@ -104,3 +135,19 @@ class SqliteWalStore:
     @staticmethod
     def row_to_retraction(r: sqlite3.Row) -> RetractedPuckRecord:
         return RetractedPuckRecord(str(r["puck_code"]), str(r["sinter_batch_id"]), int(r["recipe_version"]), float(r["old_tp"]), str(r["reason"]), int(r["recorded_ts"]))
+
+    @staticmethod
+    def row_to_puck_entry(r: sqlite3.Row) -> CommittedPuckEntry:
+        return CommittedPuckEntry(
+            puck_code=str(r["puck_code"]),
+            sinter_batch_id=str(r["sinter_batch_id"]),
+            recipe_version=int(r["recipe_version"]),
+            shard_id=int(r["shard_id"]),
+            translucency_tp=float(r["translucency_tp"]),
+            yttria_z=float(r["yttria_z"]),
+            density_z=float(r["density_z"]),
+            power_log_ratio=float(r["power_log_ratio"]),
+            temp_delta_norm=float(r["temp_delta_norm"]),
+            weighted_score=float(r["weighted_score"]),
+            feature_hash_hex=str(r["feature_hash_hex"]),
+        )

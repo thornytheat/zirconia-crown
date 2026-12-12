@@ -89,6 +89,81 @@ def run_fault_replay(db_path: str = ":memory:") -> dict[str, object]:
     }
 
 
+def run_retraction_replay(db_path: str = ":memory:") -> dict[str, object]:
+    """Exercise online bad-puck withdrawal, release board, and stream recompute."""
+    compare = CrownCompareService()
+    ledger = DentalLedgerService(db_path=db_path)
+    try:
+        active = ledger.get_active_version()
+        batch_ids = ["RETRACT-BATCH-A", "RETRACT-BATCH-B", "RETRACT-BATCH-C"]
+        for idx, batch_id in enumerate(batch_ids):
+            cohort = compare.generate_synthetic_cohort(
+                count=12,
+                sinter_batch_id=batch_id,
+                recipe_version=active.version,
+                seed=7100 + idx,
+            )
+            compare.run_pipeline_batch(
+                readings=cohort,
+                ledger=ledger,
+                batch_size=4,
+                shard_count=3,
+            )
+        target_batch = batch_ids[0]
+        target_puck = f"ZR-{active.version:02d}-00003"
+        before_board = ledger.release_board(recipe_version=active.version)
+        before_releasable = sum(1 for e in before_board if e.releasable)
+
+        outcome = compare.retract_bad_puck(
+            puck_code=target_puck,
+            sinter_batch_id=target_batch,
+            reason="spectrophotometer_recheck_rejected",
+            ledger=ledger,
+        )
+        replay_outcome = compare.retract_bad_puck(
+            puck_code=target_puck,
+            sinter_batch_id=target_batch,
+            reason="duplicate_recheck_retry",
+            ledger=ledger,
+        )
+        tainted_board = ledger.release_board(recipe_version=active.version)
+        review = compare.reconcile_committed_batch(target_batch, ledger)
+
+        recompute = compare.recompute_recipe_version(active.version, ledger)
+        final_board = ledger.release_board(recipe_version=active.version)
+        final_review = compare.reconcile_committed_batch(target_batch, ledger)
+        checkpoint = ledger.get_checkpoint(active.version)
+        return {
+            "command": "retraction-replay",
+            "retraction_applied": outcome.applied,
+            "retry_idempotent": (not replay_outcome.applied)
+            and replay_outcome.reason == "already_retracted",
+            "remaining_valid_count": outcome.remaining_valid_count,
+            "adjusted_mean_tp": round(outcome.adjusted_mean_tp, 12),
+            "adjusted_digest": outcome.adjusted_digest_sha256,
+            "downstream_held_batches": outcome.downstream_held_batches,
+            "release_board_before_releasable": before_releasable,
+            "release_board_tainted": [
+                {"batch": e.sinter_batch_id, "releasable": e.releasable, "status": e.assessment_status}
+                for e in tainted_board
+            ],
+            "review_consistent_before_recompute": review.consistent,
+            "recomputed_batches": recompute.recomputed_batches,
+            "blocked_batches": list(recompute.blocked_batches),
+            "final_release_summary": ledger.get_release_summary(recipe_version=active.version),
+            "final_review_consistent": final_review.consistent,
+            "final_digest_match": final_review.digest_match,
+            "final_step_index": checkpoint.step_index,
+            "final_revision": checkpoint.revision,
+            "final_release_board": [
+                {"batch": e.sinter_batch_id, "releasable": e.releasable, "status": e.assessment_status}
+                for e in final_board
+            ],
+        }
+    finally:
+        ledger.close()
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="zirconia-crown",
@@ -106,6 +181,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_replay = sub.add_parser("fault-replay", help="Replay parity, quarantine, and rollback faults")
     p_replay.add_argument("--db-path", default=":memory:", help="SQLite ledger path")
+
+    p_retract = sub.add_parser(
+        "retraction-replay",
+        help="Replay online bad-puck withdrawal, release board, and recompute",
+    )
+    p_retract.add_argument("--db-path", default=":memory:", help="SQLite ledger path")
 
     p_serve = sub.add_parser("serve", help="Start standard-library HTTP API server")
     p_serve.add_argument("--host", default=os.environ.get("ZIRCONIA_HOST", "0.0.0.0"))
@@ -132,6 +213,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
     if args.subcommand == "fault-replay":
         print(json.dumps(run_fault_replay(db_path=args.db_path), ensure_ascii=False, indent=2))
+        return 0
+    if args.subcommand == "retraction-replay":
+        print(json.dumps(run_retraction_replay(db_path=args.db_path), ensure_ascii=False, indent=2))
         return 0
     if args.subcommand == "serve":
         server, app = create_http_server(

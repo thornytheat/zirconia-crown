@@ -2,21 +2,34 @@
 
 from __future__ import annotations
 
+import json
 import math
 import random
 import time
 import tracemalloc
+from dataclasses import dataclass
 from typing import Sequence
 
 from zirconia_crown.cavity_reducer.contracts import CavityReductionReport
+from zirconia_crown.cavity_reducer.puck_fold import finalize_reduction
 from zirconia_crown.cavity_reducer.service import CavityReducerService
-from zirconia_crown.dental_ledger.contracts import DensifyCheckpoint, RecipeVersion
+from zirconia_crown.dental_ledger.contracts import (
+    DensifyCheckpoint,
+    LedgerError,
+    RecipeVersion,
+)
 from zirconia_crown.dental_ledger.service import DentalLedgerService
 from zirconia_crown.microwave_step.service import MicrowaveStepService
 from zirconia_crown.puck_collector.contracts import PuckReading
 from zirconia_crown.puck_collector.service import PuckCollectorService
+from zirconia_crown.shade_aligner.contracts import AlignedPuckFeature
 from zirconia_crown.shade_aligner.service import ShadeAlignerService
-from zirconia_crown.transluc_gate.contracts import GateVerdict
+from zirconia_crown.transluc_gate.contracts import (
+    GateVerdict,
+    OnlineRetractionOutcome,
+    TranslucencyGatePolicy,
+    VersionRecomputeReport,
+)
 from zirconia_crown.transluc_gate.service import TranslucGateService
 
 from .contracts import (
@@ -25,6 +38,29 @@ from .contracts import (
     FiveModeParityReport,
     ModeSummary,
 )
+
+
+@dataclass(frozen=True)
+class BatchReconcileReport:
+    """Review-sheet reconciliation between persisted ledger and surviving puck recompute."""
+
+    sinter_batch_id: str
+    recipe_version: int
+    assessment_status: str
+    ledger_valid_count: int
+    recomputed_valid_count: int
+    ledger_mean_tp: float
+    recomputed_mean_tp: float
+    ledger_var_tp: float
+    recomputed_var_tp: float
+    ledger_digest: str
+    recomputed_digest: str
+    mean_abs_diff: float
+    var_abs_diff: float
+    digest_match: bool
+    consistent: bool
+    retracted_count: int
+    quarantined_shard_ids: tuple[int, ...]
 
 
 class CrownCompareService:
@@ -87,9 +123,113 @@ class CrownCompareService:
             shard_count=shard_count,
             pad_to_batch_size=pad_to_batch_size,
         )
-        reduction = self._reducer.reduce_from_plan(plan, aligner=self._aligner)
-        verdict = self._gate.evaluate_and_commit(reduction, ledger=ledger)
+        _, aligned = self._aligner.align_plan(plan)
+        clean_features: list[AlignedPuckFeature] = [
+            feat for mb in aligned for feat in mb.features if feat.valid_mask == 1
+        ]
+        reduction = self._reducer.reduce_microbatches(aligned)
+        verdict = self._gate.evaluate_and_commit(
+            reduction,
+            ledger=ledger,
+            clean_features=clean_features,
+        )
         return reduction, verdict
+
+    def retract_bad_puck(
+        self,
+        puck_code: str,
+        sinter_batch_id: str,
+        reason: str,
+        ledger: DentalLedgerService,
+        expected_tp: float | None = None,
+    ) -> OnlineRetractionOutcome:
+        """Online bad-puck withdrawal keeping ledger/densification/review sheets aligned."""
+        return self._gate.retract_committed_puck(
+            puck_code=puck_code,
+            sinter_batch_id=sinter_batch_id,
+            reason=reason,
+            ledger=ledger,
+            expected_tp=expected_tp,
+        )
+
+    def recompute_recipe_version(
+        self,
+        recipe_version: int,
+        ledger: DentalLedgerService,
+        policy: TranslucencyGatePolicy | None = None,
+    ) -> VersionRecomputeReport:
+        """Streaming recompute of a tainted recipe version without blocking new reporting."""
+        return self._gate.recompute_version(
+            recipe_version=recipe_version,
+            ledger=ledger,
+            policy=policy,
+        )
+
+    def reconcile_committed_batch(
+        self,
+        sinter_batch_id: str,
+        ledger: DentalLedgerService,
+    ) -> BatchReconcileReport:
+        """Cross-check persisted clean-cohort ledger against a survivor recompute.
+
+        Reconciliation is scoped to the clean (non-quarantined) cohort: the
+        accumulator bundle digest is the canonical clean-cohort digest, while
+        batch_commits may carry the original full-batch digest when shards were
+        quarantined at intake. Quarantined shard ids are surfaced explicitly.
+        """
+        commit = ledger.get_batch_commit(sinter_batch_id)
+        if commit is None:
+            raise LedgerError(f"unknown committed batch {sinter_batch_id}")
+        bundle = ledger.get_batch_puck_bundle(sinter_batch_id)
+        if bundle is None:
+            raise LedgerError(f"batch {sinter_batch_id} has no persisted puck ledger")
+        recomputed = self._reducer.rebuild_from_entries(
+            bundle.entries,
+            sinter_batch_id=sinter_batch_id,
+            recipe_version=commit.recipe_version,
+        )
+        retractions = ledger.list_retractions(sinter_batch_id=sinter_batch_id)
+        # Canonical clean-cohort reference persisted alongside the puck entries.
+        clean_digest = bundle.digest_sha256
+        clean_state = self._reducer.load_state(bundle.merged_state_json)
+        clean_final = finalize_reduction(
+            clean_state,
+            [self._reducer.load_state(raw) for raw in json.loads(bundle.shard_states_json)],
+        )
+        ledger_mean = clean_final.mean_tp
+        ledger_var = clean_final.var_tp
+        mean_diff = abs(ledger_mean - recomputed.mean_tp)
+        var_diff = abs(ledger_var - recomputed.var_tp)
+        digest_match = clean_digest == recomputed.digest_sha256
+        consistent = (
+            digest_match
+            and clean_state.valid_count == recomputed.valid_count
+            and mean_diff <= 1e-12
+            and var_diff <= 1e-12
+        )
+        return BatchReconcileReport(
+            sinter_batch_id=sinter_batch_id,
+            recipe_version=commit.recipe_version,
+            assessment_status=bundle.assessment_status,
+            ledger_valid_count=clean_state.valid_count,
+            recomputed_valid_count=recomputed.valid_count,
+            ledger_mean_tp=ledger_mean,
+            recomputed_mean_tp=recomputed.mean_tp,
+            ledger_var_tp=ledger_var,
+            recomputed_var_tp=recomputed.var_tp,
+            ledger_digest=clean_digest,
+            recomputed_digest=recomputed.digest_sha256,
+            mean_abs_diff=mean_diff,
+            var_abs_diff=var_diff,
+            digest_match=digest_match,
+            consistent=consistent,
+            retracted_count=len(retractions),
+            quarantined_shard_ids=bundle.quarantined_shard_ids,
+        )
+
+    def release_board(self, ledger: DentalLedgerService, recipe_version: int | None = None):
+        """Return the system-judged release board for committed batches."""
+        return ledger.release_board(recipe_version=recipe_version)
 
     def _run_mode(
         self,

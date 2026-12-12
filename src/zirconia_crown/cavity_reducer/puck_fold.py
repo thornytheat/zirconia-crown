@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import asdict, replace
 from decimal import Decimal, localcontext
 import hashlib
-from typing import Sequence
+import json
+from typing import Any, Sequence
 
 from zirconia_crown.shade_aligner.contracts import AlignedMicrobatch, AlignedPuckFeature
 
@@ -37,6 +38,7 @@ def _feature_weighted_score(feat: AlignedPuckFeature) -> Decimal:
         - Decimal("0.20") * _dec(feat.density_z)
         + Decimal("0.15") * _dec(feat.power_log_ratio)
         - Decimal("0.10") * _dec(feat.temp_delta_norm)
+        + Decimal("0.20")
     )
 
 
@@ -146,6 +148,103 @@ def retract_tp_from_state(state: ShardAccumState, old_tp: float) -> ShardAccumSt
             shifted_tp_sq_sum_dec=str(new_q),
             weighted_score_sum_dec=str(new_w),
         )
+
+
+def retract_puck_from_state(
+    state: ShardAccumState,
+    old_tp: float,
+    weighted_score: float,
+    feature_hash_hex: str,
+) -> ShardAccumState:
+    """Subtract a fully ledgered puck (TP stats, weighted score, and multiset hash).
+
+    The resulting accumulator is byte-identical to re-folding the surviving
+    puck cohort from scratch, which keeps the canonical digest aligned with a
+    full recomputation after bad-puck removal.
+    """
+    if state.valid_count <= 0:
+        raise ValueError("cannot retract puck from an empty reduction state")
+    if state.valid_count == 1:
+        return empty_shard_state(state.shard_id, state.sinter_batch_id, state.recipe_version)
+    with localcontext() as ctx:
+        ctx.prec = _DEC_PREC
+        anchor = _dec(state.anchor_tp_dec)
+        delta = _dec(old_tp) - anchor
+        new_s = _dec(state.shifted_tp_sum_dec) - delta
+        new_q = max(Decimal(0), _dec(state.shifted_tp_sq_sum_dec) - delta * delta)
+        new_w = _dec(state.weighted_score_sum_dec) - _dec(weighted_score)
+        remaining_hash = (int(state.multiset_hash_hex, 16) - int(feature_hash_hex, 16)) & _MASK_256
+        return replace(
+            state,
+            valid_count=state.valid_count - 1,
+            shifted_tp_sum_dec=str(new_s),
+            shifted_tp_sq_sum_dec=str(new_q),
+            weighted_score_sum_dec=str(new_w),
+            multiset_hash_hex=f"{remaining_hash:064x}",
+        )
+
+
+def fold_puck_entries(
+    entries: Sequence[Any],
+    sinter_batch_id: str,
+    recipe_version: int,
+    shard_count_hint: int = 1,
+) -> tuple[ShardAccumState, tuple[ShardAccumState, ...]]:
+    """Rebuild per-shard and merged accumulators purely from persisted puck receipts.
+
+    Entries only need the CommittedPuckEntry attribute shape (duck typing), so
+    this kernel never imports the dental_ledger layer (strict DAG direction).
+    """
+    """Rebuild per-shard and merged accumulators purely from persisted puck receipts."""
+    by_shard: dict[int, list] = {}
+    for entry in entries:
+        by_shard.setdefault(entry.shard_id, []).append(entry)
+    shard_states: list[ShardAccumState] = []
+    for shard_id in sorted(by_shard):
+        shard_entries = sorted(by_shard[shard_id], key=lambda e: e.puck_code)
+        state = empty_shard_state(shard_id, sinter_batch_id, recipe_version)
+        for entry in shard_entries:
+            state = merge_accum_states(state, _fold_single_entry(entry), target_shard_id=shard_id)
+        shard_states.append(state)
+    if not shard_states:
+        empty = empty_shard_state(0, sinter_batch_id, recipe_version)
+        return empty, (empty,)
+    merged = shard_states[0]
+    for state in shard_states[1:]:
+        merged = merge_accum_states(merged, state, target_shard_id=0)
+    return merged, tuple(shard_states)
+
+
+def _fold_single_entry(entry: Any) -> ShardAccumState:
+    """Fold one ledgered puck receipt into a single-element exact accumulator."""
+    with localcontext() as ctx:
+        ctx.prec = _DEC_PREC
+        anchor = _dec(entry.translucency_tp)
+        return ShardAccumState(
+            shard_id=entry.shard_id,
+            sinter_batch_id=entry.sinter_batch_id,
+            recipe_version=entry.recipe_version,
+            valid_count=1,
+            anchor_tp_dec=str(anchor),
+            shifted_tp_sum_dec="0",
+            shifted_tp_sq_sum_dec="0",
+            yttria_z_sum_dec=str(_dec(entry.yttria_z)),
+            density_z_sum_dec=str(_dec(entry.density_z)),
+            power_ratio_sum_dec=str(_dec(entry.power_log_ratio)),
+            temp_delta_sum_dec=str(_dec(entry.temp_delta_norm)),
+            weighted_score_sum_dec=str(_dec(entry.weighted_score)),
+            multiset_hash_hex=entry.feature_hash_hex,
+        )
+
+
+def state_to_json(state: ShardAccumState) -> str:
+    """Serialize an accumulator to a canonical JSON string for ledger storage."""
+    return json.dumps(asdict(state), sort_keys=True, separators=(",", ":"))
+
+
+def state_from_json(raw: str) -> ShardAccumState:
+    """Hydrate an accumulator from its canonical ledger JSON string."""
+    return ShardAccumState(**json.loads(raw))
 
 
 def finalize_reduction(

@@ -24,6 +24,9 @@ PYTHONPATH=src python3 -m zirconia_crown.cli bench --items 1000 --batch-size 32
 # 运行五态批不变对拍与版本回滚脏批次隔离回放
 PYTHONPATH=src python3 -m zirconia_crown.cli fault-replay
 
+# 运行在线坏坯撤回、失效前缀暂扣、复核单与流式重算端到端回放
+PYTHONPATH=src python3 -m zirconia_crown.cli retraction-replay
+
 # 启动本地 HTTP API 服务（默认监听 18610 端口）
 PYTHONPATH=src python3 -m zirconia_crown.cli serve --host 127.0.0.1 --port 18610
 ```
@@ -50,6 +53,10 @@ PYTHONPATH=src python3 -m zirconia_crown.cli serve --host 127.0.0.1 --port 18610
 - `GET /api/pucks/checkpoints`：查询当前激活工艺版本的最新致密检查点、提交批次计数与隔离腔片列表。
 - `POST /api/pucks/versions/rollback`：将激活工艺配方回滚至目标版本号，并自动隔离后续到达的旧版本脏批次。
 - `POST /api/pucks/reconcile`：对给定坯块样本执行逐条/微批/合批/乱序/分片五态对拍并输出偏差对账摘要。
+- `POST /api/pucks/retractions`：分光室复检判废后在线撤回坏坯，精确重算台账统计并暂扣同版本失效前缀炉次（重试幂等、不重复扣减）。
+- `POST /api/pucks/recompute`：按提交序流式重算指定配方版本，收敛后台账、致密检查点与复核单与剔除后重算一致。
+- `GET /api/pucks/release-board`：系统判定的每炉次放行状态（失效前缀规则），新报工不阻塞、失效评估不放行。
+- `GET /api/pucks/review-sheet?sinter_batch_id=...`：单炉台账值与剔除后重算值的复核单（含摘要与逐项偏差）。
 
 ## 容器化部署
 

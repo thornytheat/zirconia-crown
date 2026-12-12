@@ -10,7 +10,12 @@ from typing import Any
 from urllib.parse import urlparse
 
 from zirconia_crown.crown_compare.service import CrownCompareService
-from zirconia_crown.dental_ledger.contracts import LedgerError, VersionNotFoundError
+from zirconia_crown.dental_ledger.contracts import (
+    BatchReplayError,
+    LedgerError,
+    PuckNotFoundError,
+    VersionNotFoundError,
+)
 from zirconia_crown.dental_ledger.service import DentalLedgerService
 from zirconia_crown.puck_collector.contracts import PuckReading
 
@@ -21,6 +26,10 @@ ROUTES_MANIFEST: tuple[dict[str, str], ...] = (
     {"method": "GET", "path": "/api/pucks/checkpoints", "summary": "Inspect active version checkpoint and quarantines"},
     {"method": "POST", "path": "/api/pucks/versions/rollback", "summary": "Rollback active sintering recipe version"},
     {"method": "POST", "path": "/api/pucks/reconcile", "summary": "Run five-mode batch parity reconciliation"},
+    {"method": "POST", "path": "/api/pucks/retractions", "summary": "Withdraw a re-inspection rejected bad puck online"},
+    {"method": "POST", "path": "/api/pucks/recompute", "summary": "Stream-recompute a tainted recipe version lineage"},
+    {"method": "GET", "path": "/api/pucks/release-board", "summary": "System-judged per-batch release eligibility"},
+    {"method": "GET", "path": "/api/pucks/review-sheet", "summary": "Ledger vs survivor recompute reconciliation for a batch"},
 )
 
 
@@ -85,6 +94,9 @@ class ZirconiaApiApp:
                 "committed_batches": snapshot.committed_batches,
                 "quarantined_shards": [asdict(q) for q in snapshot.quarantined_shards],
                 "retracted_pucks": [asdict(r) for r in snapshot.retracted_pucks],
+                "release_summary": self.ledger.get_release_summary(
+                    recipe_version=snapshot.active_version.version
+                ),
             }
 
         if verb == "POST" and path == "/api/pucks/batches":
@@ -95,6 +107,18 @@ class ZirconiaApiApp:
 
         if verb == "POST" and path == "/api/pucks/reconcile":
             return self._handle_reconcile(body)
+
+        if verb == "POST" and path == "/api/pucks/retractions":
+            return self._handle_retraction(body)
+
+        if verb == "POST" and path == "/api/pucks/recompute":
+            return self._handle_recompute(body)
+
+        if verb == "GET" and path == "/api/pucks/release-board":
+            return self._handle_release_board(raw_path)
+
+        if verb == "GET" and path == "/api/pucks/review-sheet":
+            return self._handle_review_sheet(raw_path)
 
         return HTTPStatus.NOT_FOUND, {"error": f"route not found: {verb} {path}"}
 
@@ -189,6 +213,82 @@ class ZirconiaApiApp:
             shard_count=int(body.get("shard_count", 3)),
         )
         return HTTPStatus.OK, asdict(report)
+
+    def _handle_retraction(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        puck_code = body.get("puck_code")
+        sinter_batch_id = body.get("sinter_batch_id")
+        if not puck_code or not sinter_batch_id:
+            return HTTPStatus.BAD_REQUEST, {
+                "error": "fields 'puck_code' and 'sinter_batch_id' are required"
+            }
+        reason = str(body.get("reason", "spectrophotometer_recheck_rejected"))
+        expected_tp = body.get("expected_tp")
+        try:
+            outcome = self.compare.retract_bad_puck(
+                puck_code=str(puck_code),
+                sinter_batch_id=str(sinter_batch_id),
+                reason=reason,
+                ledger=self.ledger,
+                expected_tp=float(expected_tp) if expected_tp is not None else None,
+            )
+        except PuckNotFoundError as exc:
+            return HTTPStatus.NOT_FOUND, {"error": str(exc)}
+        except (LedgerError, BatchReplayError) as exc:
+            return HTTPStatus.CONFLICT, {"error": str(exc)}
+        return HTTPStatus.OK, {"retraction": asdict(outcome)}
+
+    def _handle_recompute(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        if "recipe_version" not in body:
+            recipe_version = self.ledger.get_active_version().version
+        else:
+            try:
+                recipe_version = int(body["recipe_version"])
+            except (TypeError, ValueError):
+                return HTTPStatus.BAD_REQUEST, {"error": "field 'recipe_version' must be an integer"}
+        try:
+            report = self.compare.recompute_recipe_version(
+                recipe_version=recipe_version,
+                ledger=self.ledger,
+            )
+        except (VersionNotFoundError, BatchReplayError, LedgerError) as exc:
+            return HTTPStatus.NOT_FOUND, {"error": str(exc)}
+        return HTTPStatus.OK, {
+            "report": asdict(report),
+            "release_summary": self.ledger.get_release_summary(recipe_version=recipe_version),
+        }
+
+    def _handle_release_board(self, raw_path: str) -> tuple[int, dict[str, Any]]:
+        from urllib.parse import parse_qs
+
+        query = parse_qs(urlparse(raw_path).query)
+        recipe_version: int | None = None
+        if "recipe_version" in query:
+            try:
+                recipe_version = int(query["recipe_version"][0])
+            except (TypeError, ValueError):
+                return HTTPStatus.BAD_REQUEST, {"error": "query 'recipe_version' must be an integer"}
+        board = self.ledger.release_board(recipe_version=recipe_version)
+        summary = self.ledger.get_release_summary(recipe_version=recipe_version)
+        return HTTPStatus.OK, {
+            "entries": [asdict(entry) for entry in board],
+            "summary": summary,
+        }
+
+    def _handle_review_sheet(self, raw_path: str) -> tuple[int, dict[str, Any]]:
+        from urllib.parse import parse_qs
+
+        query = parse_qs(urlparse(raw_path).query)
+        if "sinter_batch_id" not in query:
+            return HTTPStatus.BAD_REQUEST, {"error": "query 'sinter_batch_id' is required"}
+        sinter_batch_id = query["sinter_batch_id"][0]
+        try:
+            report = self.compare.reconcile_committed_batch(
+                sinter_batch_id=sinter_batch_id,
+                ledger=self.ledger,
+            )
+        except LedgerError as exc:
+            return HTTPStatus.NOT_FOUND, {"error": str(exc)}
+        return HTTPStatus.OK, {"review_sheet": asdict(report)}
 
 
 def create_http_server(
