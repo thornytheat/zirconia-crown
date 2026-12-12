@@ -1,0 +1,13 @@
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "18610:18610"
+    environment:
+      PYTHONPATH: /app/src
+      ZIRCONIA_DB_PATH: /app/data/zirconia_ledger.db
+      ZIRCONIA_HOST: 0.0.0.0
+      ZIRCONIA_PORT: "18610"
+    restart: unless-stopped
